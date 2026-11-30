@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { createClient } from "@/lib/supabase/server";
-import { createAdminClient } from "@/lib/supabase/admin-client";
+import { createR2UploadUrl, getR2PublicUrl } from "@/lib/r2";
 import { getCurrentUserPlayer } from "@/lib/queries";
 
 const ALLOWED_TYPES = [
@@ -73,26 +73,20 @@ export async function GET(
     const ext = fileName.split(".").pop() ?? (isVideo ? "mp4" : "jpg");
     const storagePath = `${id}/proof.${ext}`;
 
-    const admin = createAdminClient();
-    const { data, error } = await admin.storage
-      .from("ad-fundums")
-      .createSignedUploadUrl(storagePath, { upsert: true });
-
-    if (error || !data) {
-      console.error("Failed to create signed upload URL:", error);
+    let signedUrl: string;
+    try {
+      signedUrl = await createR2UploadUrl(storagePath, fileType);
+    } catch (error) {
+      console.error("Failed to create R2 upload URL:", error);
       return NextResponse.json(
         { error: "Failed to create upload URL" },
         { status: 500 },
       );
     }
 
-    const { data: urlData } = admin.storage
-      .from("ad-fundums")
-      .getPublicUrl(storagePath);
-
     return NextResponse.json({
-      signedUrl: data.signedUrl,
-      publicUrl: urlData.publicUrl,
+      signedUrl,
+      publicUrl: getR2PublicUrl(storagePath),
       mediaType: isVideo ? "video" : "image",
     });
   } catch (error) {

@@ -553,7 +553,7 @@ export function AdFundumFeed({
       return;
     }
 
-    // Step 2: upload the file directly to Supabase (bypasses Vercel body limit)
+    // Step 2: upload the file directly to Cloudflare R2 (bypasses Vercel body limit)
     const uploadOk = await new Promise<boolean>((resolve) => {
       const xhr = new XMLHttpRequest();
       xhr.upload.addEventListener("progress", (e) => {

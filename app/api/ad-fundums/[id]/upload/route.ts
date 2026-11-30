@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { createClient } from "@/lib/supabase/server";
-import { createAdminClient } from "@/lib/supabase/admin-client";
+import { getR2PublicUrl, putR2Object } from "@/lib/r2";
 import {
   getCurrentUserPlayer,
   completeAdFundum,
@@ -99,25 +99,19 @@ export async function POST(
     const arrayBuffer = await file.arrayBuffer();
     const buffer = new Uint8Array(arrayBuffer);
 
-    const adminClient = createAdminClient();
-    const { error: uploadError } = await adminClient.storage
-      .from("ad-fundums")
-      .upload(storagePath, buffer, { contentType: file.type, upsert: true });
-
-    if (uploadError) {
-      console.error("Storage upload error:", uploadError);
+    try {
+      await putR2Object(storagePath, buffer, file.type);
+    } catch (uploadError) {
+      console.error("R2 upload error:", uploadError);
       return NextResponse.json(
         { error: "Failed to upload file" },
         { status: 500 },
       );
     }
 
-    const { data: urlData } = adminClient.storage
-      .from("ad-fundums")
-      .getPublicUrl(storagePath);
-
+    const publicUrl = getR2PublicUrl(storagePath);
     const mediaType = isVideo ? "video" : "image";
-    const ok = await completeAdFundum(id, urlData.publicUrl, mediaType);
+    const ok = await completeAdFundum(id, publicUrl, mediaType);
     if (!ok) {
       return NextResponse.json(
         { error: "Failed to update ad fundum status" },
@@ -140,7 +134,7 @@ export async function POST(
 
     return NextResponse.json({
       success: true,
-      mediaUrl: urlData.publicUrl,
+      mediaUrl: publicUrl,
       newBadges,
     });
   } catch (error) {
