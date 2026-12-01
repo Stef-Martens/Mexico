@@ -1,136 +1,121 @@
-import {
-  awardCoins,
-  getLeaderboardForRange,
-  getMemberPlayersWithEmails,
-  type MemberPlayerWithEmail,
-} from "@/lib/queries";
+import { awardCoins, getMemberPlayersWithEmails } from "@/lib/queries";
 import { createAdminClient } from "@/lib/supabase/admin-client";
+import { getMonthRange, getPreviousMonthRange } from "@/lib/time-ranges";
 import {
-  getMonthBefore,
-  getMonthRange,
-  getPreviousMonthRange,
-} from "@/lib/time-ranges";
-import { buildMonthlyRecapEmail } from "@/lib/email/monthly-recap-email";
+  buildMonthlyRecapEmail,
+  buildMonthlyRecapSubject,
+} from "@/lib/email/monthly-recap-email";
 import { isEmailConfigured, sendEmail } from "@/lib/email/send-email";
+import {
+  computePersonalStats,
+  computeRecapStats,
+  type RecapAdje,
+  type RecapEvent,
+  type RecapInput,
+  type RecapPlayer,
+} from "@/lib/monthly-recap-stats";
 
-export const MONTHLY_COIN_AWARDS: Record<number, number> = {
-  1: 20,
-  2: 10,
-  3: 5,
-};
-
-export interface LeaderboardEntry {
-  player_id: string;
-  player_name: string;
-  mexico_count: number;
-}
+export { MONTHLY_COIN_AWARDS } from "@/lib/monthly-recap-stats";
 
 export interface MonthlyRecapResult {
   yearMonth: string;
   monthLabel: string;
   emailsSent: number;
   recipientCount: number;
-  honorableMentions: string[];
+  /** Headline and briefs, for logs and the cron response */
+  highlights: string[];
   coinsAwarded: { playerId: string; playerName: string; rank: number; coins: number }[];
   skipped: boolean;
   error?: string;
 }
 
-function ordinal(n: number): string {
-  const s = ["th", "st", "nd", "rd"];
-  const v = n % 100;
-  return n + (s[(v - 20) % 10] || s[v] || s[0]);
+const PAGE_SIZE = 1000;
+
+async function fetchAllRows<T>(
+  page: (from: number, to: number) => PromiseLike<{ data: T[] | null; error: { message: string } | null }>,
+): Promise<T[]> {
+  const rows: T[] = [];
+  for (let from = 0; ; from += PAGE_SIZE) {
+    const { data, error } = await page(from, from + PAGE_SIZE - 1);
+    if (error) throw new Error(`Monthly recap query failed: ${error.message}`);
+    rows.push(...(data ?? []));
+    if (!data || data.length < PAGE_SIZE) return rows;
+  }
 }
 
-function getRank(
-  leaderboard: LeaderboardEntry[],
-  playerId: string,
-): number | null {
-  const idx = leaderboard.findIndex((e) => e.player_id === playerId);
-  return idx === -1 ? null : idx + 1;
+/** Everything the recap needs, read with the service role */
+async function loadRecapInput(
+  start: string,
+  end: string,
+  yearMonth: string,
+): Promise<RecapInput> {
+  const admin = createAdminClient();
+
+  const [players, events, adjes, awards, tiers, runs] = await Promise.all([
+    fetchAllRows<RecapPlayer>((from, to) =>
+      admin.from("players").select("id, name, user_id").order("id").range(from, to),
+    ),
+    fetchAllRows<RecapEvent>((from, to) =>
+      admin
+        .from("mexico_events")
+        .select("player_id, created_at, logged_by")
+        .lt("created_at", end)
+        .order("created_at")
+        .order("id")
+        .range(from, to),
+    ),
+    fetchAllRows<RecapAdje>((from, to) =>
+      admin
+        .from("ad_fundums")
+        .select("target_player_id, assigned_by_player_id, reason, status, created_at, completed_at")
+        .lt("created_at", end)
+        .order("created_at")
+        .order("id")
+        .range(from, to),
+    ),
+    admin
+      .from("player_badges")
+      .select("player_id, badges!inner(name)")
+      .gte("awarded_at", start)
+      .lt("awarded_at", end),
+    admin
+      .from("badges")
+      .select("name, condition_value")
+      .eq("condition_type", "mexico_alltime"),
+    admin
+      .from("monthly_recap_runs")
+      .select("year_month", { count: "exact", head: true })
+      .lt("year_month", yearMonth),
+  ]);
+
+  for (const r of [awards, tiers, runs]) {
+    if (r.error) throw new Error(`Monthly recap query failed: ${r.error.message}`);
+  }
+
+  return {
+    start,
+    end,
+    yearMonth,
+    players,
+    events,
+    adjes,
+    badgeAwards: (awards.data ?? []).map((a) => ({
+      player_id: a.player_id,
+      badge_name: (a.badges as unknown as { name: string }).name,
+    })),
+    allTimeBadgeTiers: (tiers.data ?? [])
+      .filter((t) => t.condition_value != null)
+      .map((t) => ({ name: t.name, threshold: t.condition_value as number })),
+    previousIssues: runs.count ?? 0,
+  };
 }
 
-export function buildHonorableMentions(
-  current: LeaderboardEntry[],
-  previous: LeaderboardEntry[],
-): string[] {
-  const mentions: string[] = [];
-
-  if (current.length === 0) {
-    return ["A quiet month — no Mexicos logged. Time to roll some dice! 🎲"];
+function getAppUrl(): string | null {
+  if (process.env.NEXT_PUBLIC_APP_URL) return process.env.NEXT_PUBLIC_APP_URL;
+  if (process.env.VERCEL_PROJECT_PRODUCTION_URL) {
+    return `https://${process.env.VERCEL_PROJECT_PRODUCTION_URL}`;
   }
-
-  const champion = current[0];
-  mentions.push(
-    `🏆 Monthly champion: ${champion.player_name} with ${champion.mexico_count} Mexico${champion.mexico_count !== 1 ? "s" : ""}!`,
-  );
-
-  if (current.length >= 2) {
-    const second = current[1];
-    mentions.push(
-      `🥈 Runner-up: ${second.player_name} (${second.mexico_count} Mexico${second.mexico_count !== 1 ? "s" : ""})`,
-    );
-  }
-
-  if (current.length >= 3) {
-    const third = current[2];
-    mentions.push(
-      `🥉 Third place: ${third.player_name} (${third.mexico_count} Mexico${third.mexico_count !== 1 ? "s" : ""})`,
-    );
-  }
-
-  if (current.length >= 2 && current[0].mexico_count - current[1].mexico_count <= 1) {
-    mentions.push(
-      `🔥 Nail-biter: ${current[0].player_name} and ${current[1].player_name} were only 1 Mexico apart!`,
-    );
-  }
-
-  let bestClimber: {
-    name: string;
-    oldRank: number;
-    newRank: number;
-    delta: number;
-  } | null = null;
-
-  for (const entry of current) {
-    const newRank = getRank(current, entry.player_id)!;
-    const oldRank = getRank(previous, entry.player_id);
-    if (oldRank === null) continue;
-    const delta = oldRank - newRank;
-    if (delta > 0 && (!bestClimber || delta > bestClimber.delta)) {
-      bestClimber = {
-        name: entry.player_name,
-        oldRank,
-        newRank,
-        delta,
-      };
-    }
-  }
-
-  if (bestClimber && bestClimber.delta > 0) {
-    mentions.push(
-      `📈 Biggest climber: ${bestClimber.name} went from ${ordinal(bestClimber.oldRank)} to ${ordinal(bestClimber.newRank)} place!`,
-    );
-  }
-
-  const newcomers = current.filter(
-    (e) => getRank(previous, e.player_id) === null,
-  );
-  if (newcomers.length > 0 && previous.length > 0) {
-    const names = newcomers.map((e) => e.player_name).join(", ");
-    mentions.push(`🆕 New on the leaderboard: ${names}`);
-  }
-
-  const mostActive = [...current].sort(
-    (a, b) => b.mexico_count - a.mexico_count,
-  )[0];
-  if (mostActive && mostActive.mexico_count >= 10) {
-    mentions.push(
-      `💪 Mexico machine: ${mostActive.player_name} logged ${mostActive.mexico_count} Mexicos — absolute legend!`,
-    );
-  }
-
-  return mentions;
+  return null;
 }
 
 async function hasRecapAlreadyRun(yearMonth: string): Promise<boolean> {
@@ -156,29 +141,6 @@ async function recordRecapRun(
   });
 }
 
-function getPersonalSummary(
-  player: MemberPlayerWithEmail,
-  leaderboard: LeaderboardEntry[],
-  coinsEarned: number,
-  monthLabel: string,
-): string {
-  const rank = getRank(leaderboard, player.id);
-  const entry = leaderboard.find((e) => e.player_id === player.id);
-
-  if (!entry) {
-    return `You didn't log any Mexicos in ${monthLabel}, but there's always next month! 🎲`;
-  }
-
-  const rankText = rank ? `${ordinal(rank)} place` : "unranked";
-  let summary = `You logged ${entry.mexico_count} Mexico${entry.mexico_count !== 1 ? "s" : ""} in ${monthLabel}, finishing in ${rankText}.`;
-
-  if (coinsEarned > 0) {
-    summary += ` You earned ${coinsEarned} coins for your podium finish! 🪙`;
-  }
-
-  return summary;
-}
-
 export async function runMonthlyRecap(options?: {
   yearMonth?: string;
   dryRun?: boolean;
@@ -186,15 +148,12 @@ export async function runMonthlyRecap(options?: {
   /** Send a single preview email only — no coins, no run record */
   testEmailOnly?: string;
 }): Promise<MonthlyRecapResult> {
-  const monthRange = options?.yearMonth
+  const { start, end, label, yearMonth } = options?.yearMonth
     ? getMonthRange(
         parseInt(options.yearMonth.split("-")[0]),
         parseInt(options.yearMonth.split("-")[1]),
       )
     : getPreviousMonthRange();
-
-  const { start, end, label, yearMonth } = monthRange;
-  const previousMonthRange = getMonthBefore(yearMonth);
 
   const isTestSend = !!options?.testEmailOnly;
 
@@ -204,22 +163,29 @@ export async function runMonthlyRecap(options?: {
       monthLabel: label,
       emailsSent: 0,
       recipientCount: 0,
-      honorableMentions: [],
+      highlights: [],
       coinsAwarded: [],
       skipped: true,
     };
   }
 
-  const [leaderboard, previousLeaderboard, members] = await Promise.all([
-    getLeaderboardForRange(start, end),
-    getLeaderboardForRange(previousMonthRange.start, previousMonthRange.end),
+  const [input, members] = await Promise.all([
+    loadRecapInput(start, end, yearMonth),
     getMemberPlayersWithEmails(),
   ]);
+  const stats = computeRecapStats(input);
 
-  const honorableMentions = buildHonorableMentions(
-    leaderboard,
-    previousLeaderboard,
-  );
+  const highlights = [
+    stats.headline.title,
+    ...(stats.topNight ? [stats.topNight.title] : []),
+    ...stats.briefs.map((b) => `${b.title} ${b.text}`),
+  ];
+  const coinsAwarded: MonthlyRecapResult["coinsAwarded"] = stats.coinAwards.map((c) => ({
+    playerId: c.playerId,
+    playerName: c.name,
+    rank: c.rank,
+    coins: c.coins,
+  }));
 
   if (!(await isEmailConfigured())) {
     const { getEmailConfigError } = await import("@/lib/email/send-email");
@@ -228,7 +194,7 @@ export async function runMonthlyRecap(options?: {
       monthLabel: label,
       emailsSent: 0,
       recipientCount: members.length,
-      honorableMentions,
+      highlights,
       coinsAwarded: [],
       skipped: false,
       error:
@@ -237,85 +203,37 @@ export async function runMonthlyRecap(options?: {
     };
   }
 
-  const coinsAwarded: MonthlyRecapResult["coinsAwarded"] = [];
-
   if (!options?.dryRun && !isTestSend) {
-    for (let i = 0; i < Math.min(3, leaderboard.length); i++) {
-      const entry = leaderboard[i];
-      const rank = i + 1;
-      const coins = MONTHLY_COIN_AWARDS[rank];
-      if (!coins) continue;
-
-      await awardCoins(entry.player_id, coins);
-      coinsAwarded.push({
-        playerId: entry.player_id,
-        playerName: entry.player_name,
-        rank,
-        coins,
-      });
-    }
-  } else {
-    for (let i = 0; i < Math.min(3, leaderboard.length); i++) {
-      const entry = leaderboard[i];
-      const rank = i + 1;
-      const coins = MONTHLY_COIN_AWARDS[rank];
-      if (!coins) continue;
-      coinsAwarded.push({
-        playerId: entry.player_id,
-        playerName: entry.player_name,
-        rank,
-        coins,
-      });
+    for (const award of coinsAwarded) {
+      await awardCoins(award.playerId, award.coins);
     }
   }
 
-  let emailsSent = 0;
-
+  const appUrl = getAppUrl();
   const recipients = isTestSend
     ? (() => {
         const match = members.find(
-          (m) =>
-            m.email.toLowerCase() === options.testEmailOnly!.toLowerCase(),
+          (m) => m.email.toLowerCase() === options!.testEmailOnly!.toLowerCase(),
         );
-        if (match) return [match];
-        return [
-          {
-            id: "preview",
-            name: "Stef",
-            user_id: "preview",
-            email: options.testEmailOnly!,
-            coins: 0,
-          } satisfies MemberPlayerWithEmail,
-        ];
+        return [match ?? { id: null, name: "Preview", email: options!.testEmailOnly! }];
       })()
     : members;
 
-  for (const member of recipients) {
-    const rank = getRank(leaderboard, member.id);
-    const coinsEarned = isTestSend
-      ? (rank && rank <= 3 ? MONTHLY_COIN_AWARDS[rank] : 0)
-      : (coinsAwarded.find((c) => c.playerId === member.id)?.coins ?? 0);
+  let emailsSent = 0;
 
+  for (const member of recipients) {
     const html = buildMonthlyRecapEmail({
-      playerName: member.name,
-      monthLabel: label,
-      personalSummary:
-        member.id === "preview"
-          ? `This is a preview of the ${label} monthly recap. Your personal stats would appear here.`
-          : getPersonalSummary(member, leaderboard, coinsEarned, label),
-      honorableMentions,
-      leaderboard: leaderboard.slice(0, 10),
-      coinsEarned,
-      rank: member.id === "preview" ? null : rank,
+      stats,
+      personal: member.id ? computePersonalStats(stats, input, member.id) : null,
+      recipientName: member.name.trim(),
+      appUrl,
     });
 
     if (options?.dryRun) continue;
 
     const { success, error } = await sendEmail({
-      to: isTestSend ? options.testEmailOnly! : member.email,
-      subject: isTestSend
-        ? `🎲 [Preview] Mexico Monthly Recap — ${label}`
-        : `🎲 Mexico Monthly Recap — ${label}`,
+      to: member.email,
+      subject: buildMonthlyRecapSubject(stats, isTestSend),
       html,
     });
 
@@ -327,7 +245,7 @@ export async function runMonthlyRecap(options?: {
           monthLabel: label,
           emailsSent: 0,
           recipientCount: 1,
-          honorableMentions,
+          highlights,
           coinsAwarded,
           skipped: false,
           error,
@@ -337,7 +255,6 @@ export async function runMonthlyRecap(options?: {
     }
 
     emailsSent++;
-    if (isTestSend) break;
   }
 
   if (!options?.dryRun && !isTestSend) {
@@ -348,8 +265,8 @@ export async function runMonthlyRecap(options?: {
     yearMonth,
     monthLabel: label,
     emailsSent,
-    recipientCount: isTestSend ? 1 : members.length,
-    honorableMentions,
+    recipientCount: recipients.length,
+    highlights,
     coinsAwarded,
     skipped: false,
   };
